@@ -348,23 +348,52 @@ fn sanitize_filename(input: &str) -> String {
     safe_name.chars().take(180).collect()
 }
 
-fn unique_target(directory: &Path, original_name: &str) -> PathBuf {
+// Publish a completed temporary file without ever replacing an existing file.
+// hard_link is an atomic no-clobber operation when source and destination share a
+// filesystem (they do: both live in the private Received directory).
+fn commit_received_file(
+    part_path: &Path,
+    directory: &Path,
+    original_name: &str,
+) -> std::io::Result<PathBuf> {
     let name = sanitize_filename(original_name);
-    let first = directory.join(&name);
-    if !first.exists() { return first; }
-
     let path = Path::new(&name);
     let stem = path.file_stem().and_then(|value| value.to_str()).unwrap_or("file");
     let extension = path.extension().and_then(|value| value.to_str());
-    for index in 1..10_000 {
-        let candidate_name = match extension {
-            Some(extension) => format!("{stem} ({index}).{extension}"),
-            None => format!("{stem} ({index})"),
+
+    for index in 0..10_000 {
+        let candidate_name = if index == 0 {
+            name.clone()
+        } else {
+            match extension {
+                Some(extension) => format!("{stem} ({index}).{extension}"),
+                None => format!("{stem} ({index})"),
+            }
         };
         let candidate = directory.join(candidate_name);
-        if !candidate.exists() { return candidate; }
+        match std::fs::hard_link(part_path, &candidate) {
+            Ok(()) => {
+                // The destination now references the complete file. Failure to
+                // remove the temporary name is harmless and must not invalidate it.
+                let _ = std::fs::remove_file(part_path);
+                return Ok(candidate);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
     }
-    directory.join(format!("{}-{}", Uuid::new_v4(), name))
+
+    loop {
+        let candidate = directory.join(format!("{}-{name}", Uuid::new_v4()));
+        match std::fs::hard_link(part_path, &candidate) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(part_path);
+                return Ok(candidate);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 async fn write_json_line<T: Serialize>(
@@ -708,7 +737,6 @@ async fn receive_accepted_transfer(
     }
 
     for (index, info) in view.files.iter().enumerate() {
-        let final_path = unique_target(&receive_dir, &info.name);
         let part_path = receive_dir.join(format!(".fileway-{}-{index}.part", Uuid::new_v4()));
         let mut output = fs::File::create(&part_path)
             .await
@@ -776,14 +804,17 @@ async fn receive_accepted_transfer(
             return Err((error, index, received_total));
         }
 
-        if let Err(error) = fs::rename(&part_path, &final_path).await {
-            let _ = fs::remove_file(&part_path).await;
-            return Err((
-                format!("Alınan dosya tamamlandı ancak hedefe taşınamadı: {error}"),
-                index,
-                received_total,
-            ));
-        }
+        let final_path = match commit_received_file(&part_path, &receive_dir, &info.name) {
+            Ok(path) => path,
+            Err(error) => {
+                let _ = fs::remove_file(&part_path).await;
+                return Err((
+                    format!("Alınan dosya güvenli biçimde kaydedilemedi: {error}"),
+                    index,
+                    received_total,
+                ));
+            }
+        };
 
         write_json_line(reader.get_mut(), &FileReceivedMessage {
             kind: "file_received",
@@ -1143,6 +1174,36 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_receives_never_overwrite_same_named_files() {
+        use std::{collections::HashSet, sync::Arc, thread};
+
+        let directory = std::env::temp_dir().join(format!("fileway-no-clobber-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let directory = Arc::new(directory);
+
+        let workers = (0..16).map(|index| {
+            let directory = Arc::clone(&directory);
+            thread::spawn(move || {
+                let content = format!("payload-{index}");
+                let part_path = directory.join(format!(".incoming-{index}.part"));
+                std::fs::write(&part_path, content.as_bytes()).unwrap();
+                let final_path = commit_received_file(&part_path, &directory, "report.txt").unwrap();
+                (final_path, content)
+            })
+        }).collect::<Vec<_>>();
+
+        let results = workers.into_iter().map(|worker| worker.join().unwrap()).collect::<Vec<_>>();
+        let unique_paths = results.iter().map(|(path, _)| path.clone()).collect::<HashSet<_>>();
+        assert_eq!(unique_paths.len(), 16, "every concurrent receive must get a distinct destination");
+
+        for (path, expected) in &results {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), *expected);
+        }
+
+        std::fs::remove_dir_all(directory.as_ref()).unwrap();
+    }
 
     #[test]
     fn filename_sanitization_removes_paths_and_windows_unsafe_characters() {
