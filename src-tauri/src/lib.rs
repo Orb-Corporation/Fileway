@@ -735,7 +735,6 @@ async fn receive_accepted_transfer(
     }
 
     for (index, info) in view.files.iter().enumerate() {
-        let final_path = unique_target(&receive_dir, &info.name);
         let part_path = receive_dir.join(format!(".fileway-{}-{index}.part", Uuid::new_v4()));
         let mut output = fs::File::create(&part_path)
             .await
