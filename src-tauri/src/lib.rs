@@ -826,7 +826,12 @@ async fn receive_accepted_transfer(
         .map_err(|error| (format!("Dosya kaydedildi ancak göndericiye onay iletilemedi: {error}"), index, received_total))?;
 
         let received = ReceivedFile {
-            name: info.name.clone(),
+            // Use the actual collision-free destination name so the UI can
+            // distinguish and export every received file independently.
+            name: final_path.file_name()
+                .and_then(|value| value.to_str())
+                .map(str::to_owned)
+                .unwrap_or_else(|| info.name.clone()),
             size: info.size,
             path: final_path.to_string_lossy().to_string(),
             modified: unix_millis(),
@@ -1196,7 +1201,11 @@ mod tests {
 
         let results = workers.into_iter().map(|worker| worker.join().unwrap()).collect::<Vec<_>>();
         let unique_paths = results.iter().map(|(path, _)| path.clone()).collect::<HashSet<_>>();
+        let unique_names = results.iter()
+            .map(|(path, _)| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect::<HashSet<_>>();
         assert_eq!(unique_paths.len(), 16, "every concurrent receive must get a distinct destination");
+        assert_eq!(unique_names.len(), 16, "every received file must have a distinct display/export name");
 
         for (path, expected) in &results {
             assert_eq!(std::fs::read_to_string(path).unwrap(), *expected);
