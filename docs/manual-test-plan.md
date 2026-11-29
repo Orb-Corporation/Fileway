@@ -31,6 +31,7 @@ Test one file first, then a batch.
 - [ ] Test ordinary files, large files, Unicode names, spaces, and duplicate names.
 - [ ] Existing files are not silently overwritten; a numbered name is chosen instead.
 - [ ] Start two simultaneous transfers containing the same filename. Both complete files must be retained under distinct names; neither may replace the other.
+- [ ] Export each of those received entries separately and verify that each exported file contains its own sender's payload.
 - [ ] Exporting a received file through the Save dialog produces a file with the expected size and contents.
 - [ ] Multi-file transfers preserve file boundaries and order.
 
