@@ -367,6 +367,33 @@ fn unique_target(directory: &Path, original_name: &str) -> PathBuf {
     directory.join(format!("{}-{}", Uuid::new_v4(), name))
 }
 
+/// Atomically publishes a completed temporary file without replacing an
+/// existing destination. A hard link fails with AlreadyExists instead of
+/// replacing a destination when two transfers race for the same filename.
+async fn commit_received_file(
+    part_path: &Path,
+    directory: &Path,
+    original_name: &str,
+) -> Result<PathBuf, String> {
+    for _ in 0..10_000 {
+        let target = unique_target(directory, original_name);
+        match fs::hard_link(part_path, &target).await {
+            Ok(()) => {
+                // The destination now references the complete file. Removing
+                // the temporary name is cleanup only; do not report a false
+                // transfer failure if the filesystem refuses this cleanup.
+                let _ = fs::remove_file(part_path).await;
+                return Ok(target);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(format!("Tamamlanan dosya güvenli biçimde kaydedilemedi: {error}"));
+            }
+        }
+    }
+    Err("Dosya için benzersiz bir hedef adı oluşturulamadı.".to_string())
+}
+
 async fn write_json_line<T: Serialize>(
     writer: &mut (impl AsyncWrite + Unpin),
     value: &T,
@@ -708,7 +735,6 @@ async fn receive_accepted_transfer(
     }
 
     for (index, info) in view.files.iter().enumerate() {
-        let final_path = unique_target(&receive_dir, &info.name);
         let part_path = receive_dir.join(format!(".fileway-{}-{index}.part", Uuid::new_v4()));
         let mut output = fs::File::create(&part_path)
             .await
@@ -776,14 +802,13 @@ async fn receive_accepted_transfer(
             return Err((error, index, received_total));
         }
 
-        if let Err(error) = fs::rename(&part_path, &final_path).await {
-            let _ = fs::remove_file(&part_path).await;
-            return Err((
-                format!("Alınan dosya tamamlandı ancak hedefe taşınamadı: {error}"),
-                index,
-                received_total,
-            ));
-        }
+        let final_path = match commit_received_file(&part_path, &receive_dir, &info.name).await {
+            Ok(path) => path,
+            Err(error) => {
+                let _ = fs::remove_file(&part_path).await;
+                return Err((error, index, received_total));
+            }
+        };
 
         write_json_line(reader.get_mut(), &FileReceivedMessage {
             kind: "file_received",
@@ -1151,6 +1176,56 @@ mod tests {
         assert_eq!(sanitize_filename("  ..  "), "file");
         assert_eq!(sanitize_filename("CON.txt"), "_CON.txt");
         assert_eq!(sanitize_filename("LPT1.log"), "_LPT1.log");
+    }
+
+    #[tokio::test]
+    async fn concurrent_received_files_never_overwrite_each_other() {
+        let directory = std::env::temp_dir().join(format!("fileway-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+
+        let first_part = directory.join(".first.part");
+        let second_part = directory.join(".second.part");
+        std::fs::write(&first_part, b"first payload").unwrap();
+        std::fs::write(&second_part, b"second payload").unwrap();
+
+        let (first, second) = tokio::join!(
+            commit_received_file(&first_part, &directory, "same.txt"),
+            commit_received_file(&second_part, &directory, "same.txt"),
+        );
+        let first = first.unwrap();
+        let second = second.unwrap();
+
+        assert_ne!(first, second);
+        let mut payloads = vec![
+            std::fs::read(&first).unwrap(),
+            std::fs::read(&second).unwrap(),
+        ];
+        payloads.sort();
+        assert_eq!(payloads, vec![b"first payload".to_vec(), b"second payload".to_vec()]);
+        assert!(!first_part.exists());
+        assert!(!second_part.exists());
+
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn received_file_commit_preserves_existing_destination() {
+        let directory = std::env::temp_dir().join(format!("fileway-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+
+        let existing = directory.join("report.pdf");
+        let part = directory.join(".incoming.part");
+        std::fs::write(&existing, b"original").unwrap();
+        std::fs::write(&part, b"replacement").unwrap();
+
+        let target = commit_received_file(&part, &directory, "report.pdf").await.unwrap();
+
+        assert_ne!(target, existing);
+        assert_eq!(std::fs::read(&existing).unwrap(), b"original");
+        assert_eq!(std::fs::read(&target).unwrap(), b"replacement");
+        assert!(!part.exists());
+
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
